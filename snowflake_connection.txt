@@ -1,0 +1,6 @@
+Account Identifier : MW09187.ap-south-1.aws
+Username           : KINJAL_KANJILAL_COGNIZANT_COM
+Role               : KINJAL_KANJILAL_COGNIZANT_COM_ROLE
+Database           : KINJAL_KANJILAL_COGNIZANT_COM_DB
+Warehouse          : DEMO_WH
+Schema             : TEST_SCHEMA

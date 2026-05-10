@@ -77,6 +77,172 @@ def _is_numeric_type(dtype: str) -> bool:
 
 
 # ============================================================
+# MAPPING VALIDATION AGAINST DATABASE METADATA
+# ============================================================
+
+def _fetch_table_metadata(connector, dialect: str, database: str, schema: str, table: str) -> pd.DataFrame:
+    """Fetch column metadata from the database for a given table."""
+    if dialect == "sqlite":
+        # SQLite uses PRAGMA table_info which returns: cid, name, type, notnull, dflt_value, pk
+        df = connector.execute_query(f"PRAGMA table_info({table})")
+        if df.empty:
+            return pd.DataFrame()
+        return pd.DataFrame({
+            "COLUMN_NAME": df["name"].str.upper(),
+            "DATA_TYPE": df["type"].str.upper(),
+            "IS_NULLABLE": df["notnull"].apply(lambda x: "NO" if x == 1 else "YES"),
+        })
+    elif dialect == "oracle":
+        sql = (
+            f"SELECT COLUMN_NAME, DATA_TYPE, NULLABLE AS IS_NULLABLE "
+            f"FROM ALL_TAB_COLUMNS "
+            f"WHERE OWNER = '{schema.upper()}' AND TABLE_NAME = '{table.upper()}' "
+            f"ORDER BY COLUMN_ID"
+        )
+    else:
+        # Snowflake and SQL Server use INFORMATION_SCHEMA
+        sql = (
+            f"SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE "
+            f"FROM {database}.INFORMATION_SCHEMA.COLUMNS "
+            f"WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}' "
+            f"ORDER BY ORDINAL_POSITION"
+        )
+    return connector.execute_query(sql)
+
+
+def validate_mapping_against_db(connector, mappings: dict, dialect: str, side: str) -> dict:
+    """
+    Validate mapping entries against actual database metadata.
+
+    Args:
+        connector: DatabaseConnector instance
+        mappings: Parsed mapping dict from parse_mapping()
+        dialect: 'snowflake', 'oracle', 'mssql', or 'sqlite'
+        side: 'source' or 'target'
+
+    Returns:
+        {
+            "errors": [str, ...],       # blocking issues
+            "warnings": [str, ...],     # non-blocking issues
+            "actual_metadata": {        # real column info from DB
+                "TABLE_NAME": {
+                    "columns": {"COL_NAME": {"data_type": ..., "is_nullable": ...}},
+                }
+            }
+        }
+    """
+    errors = []
+    warnings = []
+    actual_metadata = {}
+
+    # Determine which mapping fields to use based on side
+    db_key = f"{side}_database"
+    schema_key = f"{side}_schema"
+    table_key = f"{side}_table_name"
+    col_key = f"{side}_column"
+    dtype_key = f"{side}_data_type"
+
+    # Collect unique tables from the mapping
+    tables_to_check = {}
+    for key, mapping in mappings.items():
+        table_name = mapping[table_key]
+        if table_name not in tables_to_check:
+            tables_to_check[table_name] = {
+                "database": mapping[db_key],
+                "schema": mapping[schema_key],
+                "columns": [],
+            }
+        for col in mapping["columns"]:
+            tables_to_check[table_name]["columns"].append(col)
+
+    for table_name, info in tables_to_check.items():
+        try:
+            meta_df = _fetch_table_metadata(
+                connector, dialect, info["database"], info["schema"], table_name
+            )
+        except Exception as e:
+            errors.append(f"[{side.upper()}] Cannot query metadata for {table_name}: {e}")
+            continue
+
+        if meta_df.empty:
+            errors.append(
+                f"[{side.upper()}] Table '{table_name}' not found in "
+                f"{info['database']}.{info['schema']}"
+            )
+            continue
+
+        # Build lookup of actual columns
+        actual_cols = {}
+        for _, row in meta_df.iterrows():
+            col_name = str(row["COLUMN_NAME"]).upper()
+            actual_cols[col_name] = {
+                "data_type": str(row["DATA_TYPE"]).upper(),
+                "is_nullable": str(row["IS_NULLABLE"]).upper(),
+            }
+        actual_metadata[table_name] = {"columns": actual_cols}
+
+        # Validate each mapped column
+        for col in info["columns"]:
+            mapped_col = str(col[col_key]).upper()
+            mapped_dtype = str(col[dtype_key]).upper()
+            mapped_nullable = "YES" if col.get("is_nullable", True) else "NO"
+
+            if mapped_col not in actual_cols:
+                errors.append(
+                    f"[{side.upper()}] Column '{col[col_key]}' does not exist "
+                    f"in table '{table_name}'. "
+                    f"Available columns: {', '.join(actual_cols.keys())}"
+                )
+                continue
+
+            actual = actual_cols[mapped_col]
+
+            # Data type check — warn if the base types don't look compatible
+            actual_dtype = actual["data_type"]
+            if mapped_dtype and mapped_dtype != actual_dtype:
+                # Don't warn for common compatible pairs
+                compatible = _are_types_compatible(mapped_dtype, actual_dtype)
+                if not compatible:
+                    warnings.append(
+                        f"[{side.upper()}] {table_name}.{mapped_col}: "
+                        f"mapping says '{mapped_dtype}' but actual is '{actual_dtype}'"
+                    )
+
+            # Nullable check
+            actual_nullable = actual["is_nullable"]
+            if mapped_nullable == "NO" and actual_nullable == "YES":
+                warnings.append(
+                    f"[{side.upper()}] {table_name}.{mapped_col}: "
+                    f"mapping says NOT NULL but actual column allows NULLs"
+                )
+
+    return {"errors": errors, "warnings": warnings, "actual_metadata": actual_metadata}
+
+
+def _are_types_compatible(mapped: str, actual: str) -> bool:
+    """Check if two data type strings are reasonably compatible."""
+    # Normalize common equivalences
+    compatible_groups = [
+        {"INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "NUMBER", "NUMERIC", "DECIMAL"},
+        {"FLOAT", "DOUBLE", "REAL", "NUMBER", "NUMERIC", "DECIMAL"},
+        {"VARCHAR", "TEXT", "STRING", "CHAR", "NVARCHAR", "VARCHAR2", "CLOB", "NCHAR"},
+        {"DATE", "DATETIME", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ"},
+        {"BOOLEAN", "BOOL"},
+    ]
+    mapped_upper = mapped.upper().split("(")[0].strip()  # strip precision like VARCHAR(100)
+    actual_upper = actual.upper().split("(")[0].strip()
+
+    if mapped_upper == actual_upper:
+        return True
+
+    for group in compatible_groups:
+        if mapped_upper in group and actual_upper in group:
+            return True
+
+    return False
+
+
+# ============================================================
 # TEST CASE GENERATION - CORTEX AI (PRIMARY)
 # ============================================================
 
@@ -109,6 +275,50 @@ def generate_test_cases_with_cortex(cortex_ai, mapping_df: pd.DataFrame,
         target_metadata=target_metadata,
     )
 
+    # Backfill source_table/target_table from the mapping if Cortex didn't include them
+    # Build a lookup: table_name -> (full_source_ref, full_target_ref)
+    table_lookup = {}
+    for _, row in mapping_df.iterrows():
+        tbl_name = str(row["source_table"]).upper()
+        if tbl_name not in table_lookup:
+            src_full = f"{row['source_database']}.{row['source_schema']}.{row['source_table']}"
+            tgt_full = f"{row['target_database']}.{row['target_schema']}.{row['target_table']}"
+            table_lookup[tbl_name] = (src_full, tgt_full)
+
+    # Also map target table names in case they differ
+    for _, row in mapping_df.iterrows():
+        tbl_name = str(row["target_table"]).upper()
+        if tbl_name not in table_lookup:
+            src_full = f"{row['source_database']}.{row['source_schema']}.{row['source_table']}"
+            tgt_full = f"{row['target_database']}.{row['target_schema']}.{row['target_table']}"
+            table_lookup[tbl_name] = (src_full, tgt_full)
+
+    # Fallback defaults (first table pair)
+    all_source = mapping_df["source_database"] + "." + mapping_df["source_schema"] + "." + mapping_df["source_table"]
+    all_target = mapping_df["target_database"] + "." + mapping_df["target_schema"] + "." + mapping_df["target_table"]
+    default_source = all_source.iloc[0] if len(all_source) > 0 else ""
+    default_target = all_target.iloc[0] if len(all_target) > 0 else ""
+
+    for tc in test_cases:
+        if not tc.get("source_table") or not tc.get("target_table"):
+            # Try to detect table name from description or SQL
+            desc = tc.get("description", "").upper()
+            sql_text = (tc.get("sql", "") + tc.get("source_sql", "") + tc.get("target_sql", "")).upper()
+            matched = False
+            for tbl_name, (src_ref, tgt_ref) in table_lookup.items():
+                if tbl_name in desc or tbl_name in sql_text:
+                    if not tc.get("source_table"):
+                        tc["source_table"] = src_ref
+                    if not tc.get("target_table"):
+                        tc["target_table"] = tgt_ref
+                    matched = True
+                    break
+            if not matched:
+                if not tc.get("source_table"):
+                    tc["source_table"] = default_source
+                if not tc.get("target_table"):
+                    tc["target_table"] = default_target
+
     return test_cases
 
 
@@ -133,11 +343,15 @@ def generate_test_cases_fallback(mappings: dict, source_dialect: str, target_dia
         # Table references adjusted for dialect
         if target_dialect == "oracle":
             target_ref = f"{mapping['target_schema']}.{mapping['target_table_name']}"
+        elif target_dialect == "sqlite":
+            target_ref = mapping['target_table_name']
         else:
             target_ref = target_table
 
         if source_dialect == "oracle":
             source_ref = f"{mapping['source_schema']}.{mapping['source_table_name']}"
+        elif source_dialect == "sqlite":
+            source_ref = mapping['source_table_name']
         else:
             source_ref = source_table
 
@@ -379,6 +593,20 @@ def execute_test_cases(source_connector: DatabaseConnector,
             execution_mode = tc.get("execution_mode", "same_db")
             test_type = tc.get("test_type", "UNKNOWN").upper()
 
+            # NULL_CHECK only needs the target — normalize execution mode
+            if test_type == "NULL_CHECK":
+                if execution_mode == "cross_db" and not tc.get("source_sql"):
+                    # Cortex may set cross_db but only provide target_sql
+                    if tc.get("target_sql"):
+                        tc["sql"] = tc["target_sql"]
+                    execution_mode = "target_only"
+                elif execution_mode == "cross_db" and tc.get("target_sql"):
+                    tc["sql"] = tc["target_sql"]
+                    execution_mode = "target_only"
+                elif not tc.get("sql") and tc.get("target_sql"):
+                    tc["sql"] = tc["target_sql"]
+                    execution_mode = "target_only"
+
             # Skip error test cases from generation
             if execution_mode == "error":
                 results.append({
@@ -554,24 +782,61 @@ def _simple_df_diff(source_df: pd.DataFrame, target_df: pd.DataFrame, direction:
     return pd.DataFrame()
 
 
+def _normalize_value(val) -> str:
+    """Normalize a value for cross-DB comparison (handles numeric precision, date formats)."""
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if s.lower() in ("none", "nan", "null", "nat", ""):
+        return ""
+    # Try to normalize as a number (handles 68000.5 vs 68000.00)
+    try:
+        num = float(s)
+        if num == int(num):
+            return str(int(num))
+        return str(num)
+    except (ValueError, OverflowError):
+        pass
+    # Strip surrounding quotes from date/string values
+    return s.strip("'\"")
+
+
 def _simple_value_diff(source_df: pd.DataFrame, target_df: pd.DataFrame) -> pd.DataFrame:
-    """Simple row-by-row comparison when compare_cols are not available."""
+    """Compare values between two DataFrames, using the first column as join key."""
     if source_df.empty or target_df.empty:
         return pd.DataFrame()
 
-    # Compare by index position
-    min_rows = min(len(source_df), len(target_df))
+    common_cols = [c for c in source_df.columns if c in target_df.columns]
+    if not common_cols:
+        return pd.DataFrame()
+
+    # Use the first common column as the join key (typically ID/PK)
+    join_col = common_cols[0]
+    compare_cols = common_cols[1:]
+
+    if not compare_cols:
+        return pd.DataFrame()
+
+    # Merge on the join key
+    merged = source_df[common_cols].merge(
+        target_df[common_cols],
+        on=join_col,
+        how="inner",
+        suffixes=("_SRC", "_TGT"),
+    )
+
     mismatches = []
-    for i in range(min_rows):
-        src_row = source_df.iloc[i].astype(str)
-        tgt_row = target_df.iloc[i].astype(str)
-        if not src_row.equals(tgt_row):
-            mismatch = {"row_index": i}
-            for col in source_df.columns:
-                if col in target_df.columns:
-                    if str(src_row.get(col, "")) != str(tgt_row.get(col, "")):
-                        mismatch[f"SOURCE_{col}"] = src_row.get(col, "")
-                        mismatch[f"TARGET_{col}"] = tgt_row.get(col, "")
+    for _, row in merged.iterrows():
+        mismatch = {join_col: row[join_col]}
+        has_mismatch = False
+        for col in compare_cols:
+            src_val = _normalize_value(row.get(f"{col}_SRC", ""))
+            tgt_val = _normalize_value(row.get(f"{col}_TGT", ""))
+            if src_val != tgt_val:
+                mismatch[f"SOURCE_{col}"] = row.get(f"{col}_SRC", "")
+                mismatch[f"TARGET_{col}"] = row.get(f"{col}_TGT", "")
+                has_mismatch = True
+        if has_mismatch:
             mismatches.append(mismatch)
 
     return pd.DataFrame(mismatches) if mismatches else pd.DataFrame()

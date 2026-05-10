@@ -1,0 +1,59 @@
+The Flow — Step by Step
+
+    1. USER selects "SQLite (Demo)" source + "Snowflake" target
+                        |
+    2. USER clicks "Setup Demo Data"
+                        |
+            +-----------+-----------+
+            |                       |
+       Creates SQLite          Connects to Snowflake
+       in-memory DB            (OAuth browser login)
+       with source data        Creates target tables
+       (10 employees,          with mismatches
+        3 departments)         in TEST_SCHEMA
+            |                       |
+            +-------stored in-------+
+                  session_state
+                        |
+    3. Mapping CSV loaded (uploaded or auto-generated)
+       Tells the tool: "SOURCE column X maps to TARGET column Y"
+                        |
+    4. USER clicks "Validate Mapping"
+            |                       |
+       SQLite PRAGMA           Snowflake INFORMATION_SCHEMA
+       table_info()            .COLUMNS query
+            |                       |
+       Checks columns          Checks columns
+       exist in source         exist in target
+            |                       |
+            +------ results --------+
+            "All tables and columns exist"
+                        |
+    5. USER clicks "Generate Test Cases"
+                        |
+            Cortex AI (via Snowflake target connection)
+            receives: mapping CSV + actual metadata
+            returns: JSON array of test cases with SQL
+                        |
+            If Cortex fails → fallback Python templates
+                        |
+    6. USER clicks "Run Validation"
+                        |
+            +-----cross-DB mode-----+
+            |                       |
+       source_sql runs          target_sql runs
+       on SQLite                on Snowflake
+       (e.g. SELECT COUNT(*)   (e.g. SELECT COUNT(*)
+        FROM EMPLOYEES)          FROM DB.SCHEMA.EMPLOYEES)
+            |                       |
+            +---both return DataFrames---+
+                        |
+            Python (pandas) compares the two DataFrames:
+            - ROW_COUNT: compare counts
+            - MISSING_ROWS: set difference on PKs
+            - VALUE_MISMATCH: merge on PK, compare values
+            - etc.
+                        |
+    7. Results displayed: PASS / FAIL / ERROR
+                        |
+    8. Excel report downloadable

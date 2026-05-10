@@ -12,7 +12,7 @@ from urllib.parse import quote_plus
 class DatabaseConnector:
     """Unified database connector supporting Snowflake, Oracle, and SQL Server."""
 
-    SUPPORTED_TYPES = ("snowflake", "oracle", "sqlserver")
+    SUPPORTED_TYPES = ("snowflake", "oracle", "sqlserver", "sqlite")
     SNOWFLAKE_AUTH_METHODS = ("externalbrowser", "password", "keypair")
 
     def __init__(self, db_type: str, **kwargs):
@@ -34,6 +34,9 @@ class DatabaseConnector:
 
         SQL Server kwargs:
             host, port, database, user, password, driver (optional)
+
+        SQLite kwargs:
+            database: path to DB file, or ':memory:' for in-memory (default)
         """
         self.db_type = db_type.lower().strip()
         if self.db_type not in self.SUPPORTED_TYPES:
@@ -59,6 +62,8 @@ class DatabaseConnector:
             required = ["host", "service_name", "user", "password"]
         elif self.db_type == "sqlserver":
             required = ["host", "database", "user", "password"]
+        elif self.db_type == "sqlite":
+            required = []  # no required params for in-memory
         else:
             required = []
 
@@ -74,6 +79,8 @@ class DatabaseConnector:
             return self._create_oracle_engine()
         elif self.db_type == "sqlserver":
             return self._create_sqlserver_engine()
+        elif self.db_type == "sqlite":
+            return self._create_sqlite_engine()
 
     def _create_snowflake_engine(self):
         account = self.params["account"]
@@ -214,6 +221,19 @@ class DatabaseConnector:
         )
         return create_engine(url)
 
+    def _create_sqlite_engine(self):
+        database = self.params.get("database", ":memory:")
+        if database == ":memory:":
+            # For in-memory SQLite, use StaticPool to share the same connection
+            from sqlalchemy.pool import StaticPool
+            return create_engine(
+                "sqlite://",
+                connect_args={"check_same_thread": False},
+                poolclass=StaticPool,
+            )
+        else:
+            return create_engine(f"sqlite:///{database}")
+
     def execute_query(self, sql: str) -> pd.DataFrame:
         """Execute a SQL query and return results as a pandas DataFrame."""
         if getattr(self, '_use_direct_connector', False):
@@ -230,6 +250,17 @@ class DatabaseConnector:
                 columns = list(result.keys())
                 rows = result.fetchall()
                 return pd.DataFrame(rows, columns=columns)
+
+    def execute_statement(self, sql: str):
+        """Execute a DDL/DML statement (CREATE TABLE, INSERT, etc.) without returning results."""
+        if getattr(self, '_use_direct_connector', False):
+            cursor = self._snowflake_conn.cursor()
+            cursor.execute(sql)
+            cursor.close()
+        else:
+            with self.engine.connect() as conn:
+                conn.execute(text(sql))
+                conn.commit()
 
     def test_connection(self) -> tuple:
         """
@@ -255,6 +286,7 @@ class DatabaseConnector:
             "snowflake": "snowflake",
             "oracle": "oracle",
             "sqlserver": "mssql",
+            "sqlite": "sqlite",
         }
         return dialect_map[self.db_type]
 

@@ -11,12 +11,14 @@ class SQLDialectAdapter:
         "snowflake": "CAST({col} AS VARCHAR)",
         "oracle": "CAST({col} AS VARCHAR2(4000))",
         "mssql": "CAST({col} AS NVARCHAR(MAX))",
+        "sqlite": "CAST({col} AS TEXT)",
     }
 
     COALESCE_STRING = {
         "snowflake": "COALESCE(CAST({col} AS VARCHAR), '')",
         "oracle": "COALESCE(CAST({col} AS VARCHAR2(4000)), ' ')",
         "mssql": "COALESCE(CAST({col} AS NVARCHAR(MAX)), '')",
+        "sqlite": "COALESCE(CAST({col} AS TEXT), '')",
     }
 
     # Schema.Table reference format
@@ -42,6 +44,9 @@ class SQLDialectAdapter:
         if dialect == "oracle":
             # Oracle uses OWNER.TABLE (schema = owner)
             return f"{schema}.{table}"
+        elif dialect == "sqlite":
+            # SQLite uses plain table names
+            return table
         else:
             # Snowflake and SQL Server use DB.SCHEMA.TABLE
             return f"{database}.{schema}.{table}"
@@ -169,6 +174,10 @@ class SQLDialectAdapter:
                 f"WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}'\n"
                 f"ORDER BY ORDINAL_POSITION"
             )
+
+    def gen_metadata_sql_sqlite(self, table: str) -> str:
+        """Generate metadata query for SQLite using PRAGMA."""
+        return f"PRAGMA table_info({table})"
 
     # ================================================================
     # NULL CHECK & RANGE QUERIES (single-table)

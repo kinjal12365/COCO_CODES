@@ -23,9 +23,11 @@ from validation_engine import (
     generate_test_cases_with_cortex,
     generate_test_cases_fallback,
     execute_test_cases,
+    validate_mapping_against_db,
 )
 from cortex_ai import CortexAITranslator, CortexAIviaSQL
 from langflow_integration import LangFlowConnector
+from demo_data import setup_demo_sqlite, setup_demo_snowflake_target, get_demo_mapping_df
 
 
 # ============================================================
@@ -189,9 +191,65 @@ def render_sqlserver_form(prefix: str) -> dict:
     }
 
 
+def render_sqlite_form(prefix: str) -> dict:
+    """Render SQLite (Demo) connection form."""
+    st.markdown(f"**{prefix} - SQLite In-Memory (Demo)**")
+    st.caption("Uses an in-memory SQLite database with sample data to simulate an on-prem source.")
+    return {"db_type": "sqlite", "database": ":memory:"}
+
+
 def get_dialect_from_db_type(db_type: str) -> str:
     """Map db_type to dialect string."""
-    return {"snowflake": "snowflake", "oracle": "oracle", "sqlserver": "mssql"}[db_type]
+    return {"snowflake": "snowflake", "oracle": "oracle", "sqlserver": "mssql", "sqlite": "sqlite"}[db_type]
+
+
+def convert_mapping_doc_to_csv_format(excel_df: pd.DataFrame,
+                                       source_db: str, source_schema: str,
+                                       target_db: str, target_schema: str) -> pd.DataFrame:
+    """
+    Convert the sample mapping doc Excel format to the tool's standard 15-column CSV format.
+
+    Excel format has: SysOrder, Target Table, Target Column, DataType, Nullable,
+                      Source Table/Column, Transformation Logic, Notes
+
+    Standard format needs: source_database, source_schema, source_table, source_column,
+                           source_data_type, target_database, target_schema, target_table,
+                           target_column, target_data_type, is_primary_key, is_nullable,
+                           validation_rule, tolerance, transformation
+    """
+    rows = []
+    target_table = str(excel_df.iloc[0]["Target Table"]).strip()
+
+    # Derive a source table name from the target table
+    source_table = f"SOURCE_{target_table}"
+
+    for _, row in excel_df.iterrows():
+        target_col = str(row["Target Column"]).strip()
+        data_type = str(row["DataType"]).strip().split("(")[0]  # strip precision
+        nullable = str(row.get("Nullable", "YES")).strip().upper()
+        transformation = str(row.get("Transformation Logic", "none"))
+        if transformation == "nan" or not transformation.strip():
+            transformation = "none"
+
+        rows.append({
+            "source_database": source_db,
+            "source_schema": source_schema,
+            "source_table": source_table,
+            "source_column": target_col,
+            "source_data_type": data_type,
+            "target_database": target_db,
+            "target_schema": target_schema,
+            "target_table": target_table,
+            "target_column": target_col,
+            "target_data_type": data_type,
+            "is_primary_key": "Y" if "ROW_ID" in target_col.upper() or "AUTOINCREMENT" in transformation.upper() or "AUTOGENERATE" in transformation.upper() else "N",
+            "is_nullable": "Y" if nullable == "YES" else "N",
+            "validation_rule": "exact_match",
+            "tolerance": "",
+            "transformation": transformation[:100],  # truncate long transformation text
+        })
+
+    return pd.DataFrame(rows)
 
 
 # ============================================================
@@ -210,7 +268,7 @@ with st.sidebar:
 
     source_db_type = st.selectbox(
         "Where is your SOURCE data?",
-        options=["Snowflake", "Oracle", "SQL Server"],
+        options=["Snowflake", "Oracle", "SQL Server", "SQLite (Demo)"],
         key="source_type",
     )
     target_db_type = st.selectbox(
@@ -229,6 +287,7 @@ with st.sidebar:
         ("SQL Server", "SQL Server"): "Both On-Prem SQL Server",
         ("Oracle", "SQL Server"): "Source Oracle -> Target SQL Server",
         ("SQL Server", "Oracle"): "Source SQL Server -> Target Oracle",
+        ("SQLite (Demo)", "Snowflake"): "Demo: SQLite In-Memory -> Snowflake",
     }
     scenario = scenario_map.get((source_db_type, target_db_type), "Custom")
     st.info(f"Scenario: **{scenario}**")
@@ -242,6 +301,8 @@ with st.sidebar:
             source_params = render_snowflake_form("source")
         elif source_db_type == "Oracle":
             source_params = render_oracle_form("source")
+        elif source_db_type == "SQLite (Demo)":
+            source_params = render_sqlite_form("source")
         else:
             source_params = render_sqlserver_form("source")
 
@@ -259,13 +320,17 @@ with st.sidebar:
     with col_test1:
         if st.button("Test Source", use_container_width=True):
             try:
-                conn = DatabaseConnector(**source_params)
+                if source_db_type == "SQLite (Demo)" and "demo_sqlite_conn" in st.session_state:
+                    conn = st.session_state["demo_sqlite_conn"]
+                else:
+                    conn = DatabaseConnector(**source_params)
                 success, msg = conn.test_connection()
                 if success:
                     st.success("Source: Connected!")
                 else:
                     st.error(f"Source: Failed - {msg}")
-                conn.close()
+                if source_db_type != "SQLite (Demo)":
+                    conn.close()
             except Exception as e:
                 st.error(f"Source connection error: {e}")
     with col_test2:
@@ -280,6 +345,62 @@ with st.sidebar:
                 conn.close()
             except Exception as e:
                 st.error(f"Target connection error: {e}")
+
+    # ========== DEMO DATA SETUP (when SQLite source is selected) ==========
+    if source_db_type == "SQLite (Demo)" and target_db_type == "Snowflake":
+        st.markdown("---")
+        st.header("Demo Data Setup")
+        st.markdown(
+            "Click below to create sample source data in SQLite (in-memory) "
+            "and target data in Snowflake with **deliberate mismatches** for validation demo."
+        )
+        st.markdown("""
+**Demo data includes:**
+- `EMPLOYEES` table (10 source rows) with mismatches in target:
+  - 1 missing row (ID=9 not in target)
+  - 1 extra row (ID=11 only in target)
+  - 1 salary mismatch (ID=3: 68000.50 → 69000.00)
+  - 1 NULL name (ID=5)
+- `DEPARTMENTS` table (3 rows, matching)
+""")
+        demo_target_db = st.text_input(
+            "Snowflake Database for demo target tables",
+            value="KINJAL_KANJILAL_COGNIZANT_COM_DB",
+            key="demo_sf_db",
+        )
+        demo_target_schema = st.text_input(
+            "Snowflake Schema for demo target tables",
+            value="TEST_SCHEMA",
+            key="demo_sf_schema",
+        )
+
+        if st.button("Setup Demo Data", type="primary", use_container_width=True):
+            with st.spinner("Setting up demo data..."):
+                try:
+                    # 1. Create SQLite source with sample data
+                    sqlite_conn = setup_demo_sqlite()
+                    st.session_state["demo_sqlite_conn"] = sqlite_conn
+                    st.success("SQLite source created with 10 employees + 3 departments")
+
+                    # 2. Create Snowflake target with deliberate mismatches
+                    sf_conn = DatabaseConnector(**target_params)
+                    setup_demo_snowflake_target(sf_conn, demo_target_db, demo_target_schema)
+                    sf_conn.close()
+                    st.success(f"Snowflake target created in {demo_target_db}.{demo_target_schema}")
+
+                    # 3. Auto-generate mapping
+                    demo_mapping = get_demo_mapping_df(
+                        source_db="DEMO", source_schema="main",
+                        target_db=demo_target_db, target_schema=demo_target_schema,
+                    )
+                    st.session_state["demo_mapping_df"] = demo_mapping
+                    st.session_state["demo_target_db"] = demo_target_db
+                    st.session_state["demo_target_schema"] = demo_target_schema
+                    st.success("Demo mapping generated! Proceed to validation below.")
+                except Exception as e:
+                    st.error(f"Demo setup error: {e}")
+                    import traceback
+                    st.code(traceback.format_exc())
 
     # ========== SECTION 3: CORTEX AI CONFIGURATION ==========
     st.markdown("---")
@@ -343,7 +464,7 @@ with st.sidebar:
     # ========== SECTION 5: MAPPING & LANGFLOW ==========
     st.markdown("---")
     st.header("5. Mapping Document")
-    uploaded_file = st.file_uploader("Upload Mapping CSV", type=["csv"], key="mapping_csv")
+    uploaded_file = st.file_uploader("Upload Mapping CSV or Excel", type=["csv", "xlsx"], key="mapping_csv")
 
     # Optional LangFlow
     st.markdown("---")
@@ -369,8 +490,29 @@ with st.sidebar:
 
 
 # ---- Main Content ----
+# Determine mapping source: file upload or demo auto-generated
+mapping_df = None
 if uploaded_file is not None:
-    mapping_df = pd.read_csv(uploaded_file)
+    file_name = uploaded_file.name.lower()
+    if file_name.endswith(".xlsx") or file_name.endswith(".xls"):
+        raw_df = pd.read_excel(uploaded_file)
+        # Detect if this is the sample mapping doc format (has "Target Table" column)
+        if "Target Table" in raw_df.columns and "source_database" not in raw_df.columns:
+            st.info("Detected **mapping doc format** (Excel). Auto-converting to standard format...")
+            # Use source/target params to fill in database/schema
+            src_db = source_params.get("database", "SOURCE_DB")
+            src_schema = source_params.get("schema", "PUBLIC")
+            tgt_db = target_params.get("database", "TARGET_DB")
+            tgt_schema = target_params.get("schema", "PUBLIC")
+            mapping_df = convert_mapping_doc_to_csv_format(raw_df, src_db, src_schema, tgt_db, tgt_schema)
+        else:
+            mapping_df = raw_df
+    else:
+        mapping_df = pd.read_csv(uploaded_file)
+elif "demo_mapping_df" in st.session_state:
+    mapping_df = st.session_state["demo_mapping_df"]
+
+if mapping_df is not None:
 
     with st.expander("Mapping Document Preview", expanded=True):
         st.dataframe(mapping_df, use_container_width=True)
@@ -401,6 +543,85 @@ if uploaded_file is not None:
 
     st.divider()
 
+    # ========== VALIDATE MAPPING AGAINST DATABASE ==========
+    st.subheader("Mapping Validation")
+    st.caption("Verify that tables and columns in the mapping actually exist in the database.")
+
+    if st.button("Validate Mapping Against Database", use_container_width=True):
+        all_errors = []
+        all_warnings = []
+
+        with st.spinner("Validating mapping against database metadata..."):
+            # Validate TARGET side
+            try:
+                target_conn = DatabaseConnector(**target_params)
+                target_result = validate_mapping_against_db(
+                    target_conn, mappings, target_dialect, "target"
+                )
+                all_errors.extend(target_result["errors"])
+                all_warnings.extend(target_result["warnings"])
+
+                # Store actual metadata for later use by Cortex AI
+                if target_result["actual_metadata"]:
+                    st.session_state["target_actual_metadata"] = target_result["actual_metadata"]
+
+                target_conn.close()
+            except Exception as e:
+                all_errors.append(f"[TARGET] Connection failed: {e}")
+
+            # Validate SOURCE side
+            try:
+                if source_params["db_type"] == "sqlite" and "demo_sqlite_conn" in st.session_state:
+                    source_conn = st.session_state["demo_sqlite_conn"]
+                else:
+                    source_conn = DatabaseConnector(**source_params)
+
+                source_result = validate_mapping_against_db(
+                    source_conn, mappings, source_dialect, "source"
+                )
+                all_errors.extend(source_result["errors"])
+                all_warnings.extend(source_result["warnings"])
+
+                if source_result["actual_metadata"]:
+                    st.session_state["source_actual_metadata"] = source_result["actual_metadata"]
+
+                if source_params["db_type"] != "sqlite":
+                    source_conn.close()
+            except Exception as e:
+                all_errors.append(f"[SOURCE] Connection failed: {e}")
+
+        # Display results
+        if all_errors:
+            for err in all_errors:
+                st.error(err)
+        if all_warnings:
+            for warn in all_warnings:
+                st.warning(warn)
+        if not all_errors and not all_warnings:
+            st.success("Mapping validated successfully! All tables and columns exist and types are compatible.")
+        elif not all_errors:
+            st.success("Mapping validated. Tables and columns exist (see warnings above for type notes).")
+
+        # Show actual metadata details
+        if "target_actual_metadata" in st.session_state:
+            with st.expander("Actual Database Metadata (from INFORMATION_SCHEMA)", expanded=False):
+                for tbl, info in st.session_state.get("target_actual_metadata", {}).items():
+                    st.markdown(f"**TARGET: {tbl}**")
+                    cols_data = [
+                        {"Column": col, "Data Type": meta["data_type"], "Nullable": meta["is_nullable"]}
+                        for col, meta in info["columns"].items()
+                    ]
+                    st.dataframe(pd.DataFrame(cols_data), use_container_width=True)
+                for tbl, info in st.session_state.get("source_actual_metadata", {}).items():
+                    st.markdown(f"**SOURCE: {tbl}**")
+                    cols_data = [
+                        {"Column": col, "Data Type": meta["data_type"], "Nullable": meta["is_nullable"]}
+                        for col, meta in info["columns"].items()
+                    ]
+                    st.dataframe(pd.DataFrame(cols_data), use_container_width=True)
+
+    st.divider()
+
     # ========== GENERATE TEST CASES ==========
     st.subheader("Test Case Generation")
 
@@ -412,9 +633,13 @@ if uploaded_file is not None:
         with st.spinner("Generating test cases with Cortex AI..."):
             try:
                 if cortex_mode == "Use Snowflake Connection (Recommended)":
-                    # Use existing Snowflake connection to call CORTEX.COMPLETE()
-                    source_conn = DatabaseConnector(**source_params)
-                    cortex_ai = CortexAIviaSQL(connector=source_conn, model=cortex_model)
+                    # Use a Snowflake connection to call CORTEX.COMPLETE()
+                    # For SQLite demo source, use the target (Snowflake) connection instead
+                    if source_params["db_type"] == "sqlite":
+                        cortex_conn = DatabaseConnector(**target_params)
+                    else:
+                        cortex_conn = DatabaseConnector(**source_params)
+                    cortex_ai = CortexAIviaSQL(connector=cortex_conn, model=cortex_model)
                 elif cortex_pat_token and cortex_account_url:
                     # Use REST API with PAT token
                     cortex_ai = CortexAITranslator(
@@ -427,13 +652,27 @@ if uploaded_file is not None:
                     st.warning("No Cortex AI credentials configured.")
 
                 if cortex_ai:
+                    # Enrich metadata with actual DB metadata if available from validation
+                    effective_source_meta = source_metadata
+                    effective_target_meta = target_metadata
+                    if "source_actual_metadata" in st.session_state and not effective_source_meta:
+                        effective_source_meta = {
+                            "db_type": source_params["db_type"],
+                            "tables": st.session_state["source_actual_metadata"],
+                        }
+                    if "target_actual_metadata" in st.session_state and not effective_target_meta:
+                        effective_target_meta = {
+                            "db_type": target_params["db_type"],
+                            "tables": st.session_state["target_actual_metadata"],
+                        }
+
                     test_cases = generate_test_cases_with_cortex(
                         cortex_ai=cortex_ai,
                         mapping_df=mapping_df,
                         source_dialect=source_dialect,
                         target_dialect=target_dialect,
-                        source_metadata=source_metadata,
-                        target_metadata=target_metadata,
+                        source_metadata=effective_source_meta,
+                        target_metadata=effective_target_meta,
                     )
                     cortex_available = True
 
@@ -450,7 +689,7 @@ if uploaded_file is not None:
 
                     # Close the connection if we opened one for Cortex
                     if cortex_mode == "Use Snowflake Connection (Recommended)":
-                        source_conn.close()
+                        cortex_conn.close()
 
             except Exception as e:
                 st.error(f"Cortex AI error: {e}")
@@ -495,12 +734,17 @@ if uploaded_file is not None:
         if st.button("Run Validation", type="primary", use_container_width=True):
             with st.spinner("Connecting to databases and executing validation queries..."):
                 try:
-                    source_conn = DatabaseConnector(**source_params)
+                    # Use persisted SQLite connector for demo mode
+                    if source_params["db_type"] == "sqlite" and "demo_sqlite_conn" in st.session_state:
+                        source_conn = st.session_state["demo_sqlite_conn"]
+                    else:
+                        source_conn = DatabaseConnector(**source_params)
                     target_conn = DatabaseConnector(**target_params)
 
                     results = execute_test_cases(source_conn, target_conn, test_cases)
 
-                    source_conn.close()
+                    if source_params["db_type"] != "sqlite":
+                        source_conn.close()
                     target_conn.close()
                 except Exception as e:
                     st.error(f"Execution error: {e}")

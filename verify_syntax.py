@@ -10,6 +10,7 @@ files = [
     'langflow_cortex_component.py',
     'validation_engine.py',
     'metadata_extractor.py',
+    'demo_data.py',
     'app.py',
 ]
 
